@@ -11,13 +11,26 @@ const DURATION_TOLERANCE_S: f64 = 0.05;
 const LEVEL_TOLERANCE_DB: f64 = 1.0;
 const SILENCE_DB: f64 = -60.0;
 const OVER_FULL_SCALE_DB: f64 = 0.5;
-pub(crate) const STATS: &str = "measure_overall=Number_of_samples:measure_perchannel=RMS_level+Peak_level";
+const RAW_STATS: &str = "measure_overall=Number_of_samples:measure_perchannel=Peak_level";
+const LEVEL_STATS: &str = "measure_overall=none:measure_perchannel=RMS_level";
+/// Opus drops DC, infrasound and everything above 20 kHz, so levels are compared only over the band it keeps. Both
+/// sides are filtered at one rate, and in floating point, where integer sources can't clip. The filters are steep
+/// enough for a channel that holds little else, and the padding gets clips of a few samples through the resampler.
+const OPUS_BAND: &str = "apad=pad_dur=0.1,aresample=48000:osf=dblp,\
+	highpass=f=30,highpass=f=30,highpass=f=30,\
+	lowpass=f=18000,lowpass=f=18000,lowpass=f=18000,lowpass=f=18000";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Levels {
 	pub duration_s: f64,
+	/// Over the band Opus keeps.
 	pub rms_db: Vec<f64>,
+	/// Of the unfiltered samples.
 	pub peak_db: Vec<f64>,
+}
+
+pub(crate) fn stats_filter(track: usize) -> String {
+	format!("astats@s{track}={RAW_STATS},{OPUS_BAND},astats@l{track}={LEVEL_STATS}")
 }
 
 pub fn push_stats_output(cmd: &mut ToolCommand, streams: &[String]) {
@@ -37,19 +50,23 @@ pub fn push_cut_stats_output(cmd: &mut ToolCommand, streams: &[String], cut: &st
 	};
 	for track in 0..streams.len() {
 		cmd.arg(format!("-filter:a:{track}"))
-			.arg(format!("{cut}astats@s{track}={STATS}"));
+			.arg(format!("{cut}{}", stats_filter(track)));
 	}
 	cmd.args(["-f", "null", "-"]);
 }
 
+/// `None` when lines are missing, which would pair levels with the wrong channels.
 #[allow(clippy::cast_precision_loss)]
 pub fn parse_levels(lines: &[String], track: usize, sample_rate: u32) -> Option<Levels> {
-	let prefix = format!("[astats@s{track} @ ");
+	let prefixes = [format!("[astats@s{track} @ "), format!("[astats@l{track} @ ")];
 	let mut rms_db = Vec::new();
 	let mut peak_db = Vec::new();
 	let mut samples = None;
 
-	for line in lines.iter().filter(|line| line.starts_with(&prefix)) {
+	for line in lines
+		.iter()
+		.filter(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)))
+	{
 		if let Some(value) = line.split("RMS level dB:").nth(1) {
 			rms_db.push(value.trim().parse().ok()?);
 		} else if let Some(value) = line.split("Peak level dB:").nth(1) {
@@ -57,6 +74,10 @@ pub fn parse_levels(lines: &[String], track: usize, sample_rate: u32) -> Option<
 		} else if let Some(value) = line.split("Number of samples:").nth(1) {
 			samples = value.trim().parse::<u64>().ok();
 		}
+	}
+
+	if rms_db.len() != peak_db.len() {
+		return None;
 	}
 
 	Some(Levels {
@@ -159,9 +180,9 @@ fn clipped_channels(
 }
 
 /// Clipping only lowers samples, those beyond full scale by at most `peak` dB, so it can only make a channel quieter,
-/// and by no more than that.
+/// and by no more than that. An infinite sample leaves no source level to compare with.
 fn clipping_explains(src: f64, out: f64, peak: f64) -> bool {
-	out.is_finite() && src > out && src - out <= peak + LEVEL_TOLERANCE_DB
+	out.is_finite() && (peak == f64::INFINITY || (src > out && src - out <= peak + LEVEL_TOLERANCE_DB))
 }
 
 fn clipped_warning(channels: &[usize], track: Option<usize>) -> Option<String> {
@@ -402,6 +423,19 @@ mod tests {
 	}
 
 	#[test]
+	fn an_infinite_sample_is_warned_about_unless_the_output_is_silent() {
+		let source = peaking(levels(10.0, &[f64::NAN]), &[f64::INFINITY]);
+
+		assert_eq!(
+			compare(&source, &levels(10.0, &[-13.7]), true, None),
+			Ok(vec![
+				"the source audio goes beyond full scale on channel 1, likely damaged; it was clipped".to_owned()
+			])
+		);
+		assert!(compare(&source, &levels(10.0, &[f64::NEG_INFINITY]), true, None).is_err());
+	}
+
+	#[test]
 	fn a_matching_channel_beyond_full_scale_gives_no_warning() {
 		let loud = peaking(levels(10.0, &[-0.4, -3.4]), &[1.9, -0.3]);
 
@@ -493,14 +527,20 @@ mod tests {
 	#[test]
 	fn parses_labelled_astats_in_any_order() {
 		let lines = [
+			"[astats@l1 @ 0000029c14119a40] Channel: 1",
+			"[astats@l1 @ 0000029c14119a40] RMS level dB: -16.989700",
 			"[astats@s1 @ 0000029c14119a40] Channel: 1",
-			"[astats@s1 @ 0000029c14119a40] RMS level dB: -16.989700",
+			"[astats@s1 @ 0000029c14119a40] Peak level dB: -13.979400",
 			"[astats@s1 @ 0000029c14119a40] Overall",
 			"[astats@s1 @ 0000029c14119a40] Number of samples: 144000",
+			"[astats@l0 @ 0000029c1411b440] Channel: 1",
+			"[astats@l0 @ 0000029c1411b440] RMS level dB: -13.467875",
+			"[astats@l0 @ 0000029c1411b440] Channel: 2",
+			"[astats@l0 @ 0000029c1411b440] RMS level dB: -inf",
 			"[astats@s0 @ 0000029c1411b440] Channel: 1",
-			"[astats@s0 @ 0000029c1411b440] RMS level dB: -13.467875",
+			"[astats@s0 @ 0000029c1411b440] Peak level dB: -10.457575",
 			"[astats@s0 @ 0000029c1411b440] Channel: 2",
-			"[astats@s0 @ 0000029c1411b440] RMS level dB: -inf",
+			"[astats@s0 @ 0000029c1411b440] Peak level dB: -inf",
 			"[astats@s0 @ 0000029c1411b440] Overall",
 			"[astats@s0 @ 0000029c1411b440] Number of samples: 88200",
 		]
@@ -508,10 +548,17 @@ mod tests {
 
 		assert_eq!(
 			parse_levels(&lines, 0, 44_100),
-			Some(levels(2.0, &[-13.467_875, f64::NEG_INFINITY]))
+			Some(peaking(
+				levels(2.0, &[-13.467_875, f64::NEG_INFINITY]),
+				&[-10.457_575, f64::NEG_INFINITY]
+			))
 		);
-		assert_eq!(parse_levels(&lines, 1, 48_000), Some(levels(3.0, &[-16.9897])));
+		assert_eq!(
+			parse_levels(&lines, 1, 48_000),
+			Some(peaking(levels(3.0, &[-16.9897]), &[-13.9794]))
+		);
 		assert_eq!(parse_levels(&lines, 2, 48_000), None);
+		assert_eq!(parse_levels(&lines[2..], 1, 48_000), None, "a level line is missing");
 	}
 
 	#[test]
@@ -519,10 +566,10 @@ mod tests {
 		let lines = [
 			"[astats@s0 @ 0000029c1411b440] Channel: 1",
 			"[astats@s0 @ 0000029c1411b440] Peak level dB: 83.800000",
-			"[astats@s0 @ 0000029c1411b440] RMS level dB: 67.500000",
+			"[astats@l0 @ 0000029c1411b440] RMS level dB: 67.500000",
 			"[astats@s0 @ 0000029c1411b440] Channel: 2",
 			"[astats@s0 @ 0000029c1411b440] Peak level dB: -inf",
-			"[astats@s0 @ 0000029c1411b440] RMS level dB: -inf",
+			"[astats@l0 @ 0000029c1411b440] RMS level dB: -inf",
 			"[astats@s0 @ 0000029c1411b440] Overall",
 			"[astats@s0 @ 0000029c1411b440] Number of samples: 48000",
 		]
@@ -546,7 +593,11 @@ mod tests {
 		let args: Vec<String> = cmd.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
 		assert_eq!(
 			args.join(" "),
-			format!("-map 0:0 -map 0:2 -filter:a:0 astats@s0={STATS} -filter:a:1 astats@s1={STATS} -f null -")
+			format!(
+				"-map 0:0 -map 0:2 -filter:a:0 {} -filter:a:1 {} -f null -",
+				stats_filter(0),
+				stats_filter(1)
+			)
 		);
 	}
 }

@@ -241,7 +241,7 @@ async fn counts_matching_stderr_lines_beyond_the_tail() {
 			"-f",
 			"lavfi",
 			"-i",
-			"sine=duration=20",
+			"sine=duration=60",
 			"-af",
 			"ashowinfo",
 			"-f",
@@ -257,8 +257,8 @@ async fn counts_matching_stderr_lines_beyond_the_tail() {
 		.unwrap();
 
 	assert!(out.completed());
-	assert!(out.counted_lines >= 800, "{}", out.counted_lines);
-	assert!(out.stderr_tail.len() <= 500);
+	assert!(out.counted_lines >= 2400, "{}", out.counted_lines);
+	assert!(out.stderr_tail.len() <= 2000);
 }
 
 #[tokio::test]

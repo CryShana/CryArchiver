@@ -26,7 +26,7 @@ use progress::{HighWater, ProgressParser};
 
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
 
-const STDERR_LINES: usize = 500;
+const STDERR_LINES: usize = 2000;
 const SILENT_BYTES_PER_SECOND: u64 = 20_000_000;
 
 #[derive(Debug, Clone)]

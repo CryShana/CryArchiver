@@ -4,7 +4,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::audio::plan::{EncodePlan, FilePlan, LayoutFix, TrackPlan};
-use crate::audio::verify::{Levels, STATS, parse_levels, push_cut_stats_output};
+use crate::audio::verify::{Levels, parse_levels, push_cut_stats_output, stats_filter};
 use crate::container::Cover;
 use crate::options::TrimWindow;
 use crate::outcome::{ErrorKind, JobError};
@@ -162,8 +162,9 @@ fn push_merge(cmd: &mut ToolCommand, encode: &EncodePlan, plan: &FilePlan) {
 	let _ = write!(
 		graph,
 		"amix=inputs={}:duration=first:normalize=0,alimiter=limit=0.95:level=0:latency=1,asplit[merged][measured];\
-		 [measured]astats@s0={STATS}[stats]",
-		sources.len()
+		 [measured]{}[stats]",
+		sources.len(),
+		stats_filter(0)
 	);
 
 	cmd.arg("-filter_complex")
@@ -275,10 +276,10 @@ mod tests {
 			format!(
 				"-hide_banner -nostdin -y -i {} -map_metadata 0 -map_chapters 0 -map 0:0 -c:a:0 libopus -b:a:0 256k \
 				 -filter:a:0 channelmap=channel_layout=5.1,aresample=resampler=soxr:osr=48000 -mapping_family:a:0 1 \
-				 -f opus {} -map 0:0 -filter:a:0 astats@s0=measure_overall=Number_of_samples:measure_perchannel=RMS_level+Peak_level \
-				 -f null -",
+				 -f opus {} -map 0:0 -filter:a:0 {} -f null -",
 				source.display(),
-				output.display()
+				output.display(),
+				stats_filter(0)
 			)
 		);
 	}

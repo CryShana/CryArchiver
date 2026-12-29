@@ -4,7 +4,7 @@ use std::path::Path;
 
 use cryarchiver_engine::audio::encode;
 use cryarchiver_engine::audio::plan::{AudioPlan, merge_file, plan_file};
-use cryarchiver_engine::audio::verify::Levels;
+use cryarchiver_engine::audio::verify::{Levels, check_tracks, measure_output};
 use cryarchiver_engine::preset::{Overrides, Speed};
 use cryarchiver_engine::probe::{MediaInfo, probe};
 use tokio_util::sync::CancellationToken;
@@ -71,6 +71,36 @@ async fn flac_becomes_48k_stereo_opus_and_reports_source_levels() {
 		(audio.codec_name.as_str(), audio.channels, audio.sample_rate),
 		("opus", Some(2), Some(48_000))
 	);
+}
+
+#[tokio::test]
+async fn sound_opus_cannot_carry_and_tiny_clips_pass_the_level_check() {
+	let dir = tempfile::tempdir().unwrap();
+	let tools = support::toolchain().await;
+
+	for (name, channel, filter) in [
+		("dc", "0.2*sin(2*PI*440*t)+0.3", "anull"),
+		("infrasound", "0.2*sin(2*PI*440*t)+0.5*sin(2*PI*1*t)", "anull"),
+		("ultrasound", "0.2*sin(2*PI*440*t)+0.3*sin(2*PI*21500*t)", "anull"),
+		("only infrasound", "0.5*sin(2*PI*3*t)", "anull"),
+		("only ultrasound", "0.3*sin(2*PI*21500*t)", "anull"),
+		("a few samples", "0.2*sin(2*PI*440*t)", "atrim=end_sample=20"),
+	] {
+		let source = dir.path().join(format!("{name}.flac"));
+		let expr = format!("aevalsrc={channel}|0.2*sin(2*PI*550*t):c=stereo:s=44100:d=5,{filter}");
+		support::ffmpeg(&["-f", "lavfi", "-i", &expr, "-c:a", "flac", source.to_str().unwrap()]);
+
+		let cancel = CancellationToken::new();
+		let info = probe(&tools, &source, &cancel).await.unwrap();
+		let AudioPlan::Encode(plan) = plan_file(&info, Speed::Moderate, &Overrides::default()) else {
+			panic!("expected an encode plan")
+		};
+		let output = dir.path().join(format!("{name}.opus"));
+		let (levels, _) = encode_file(&source, &output).await;
+		let measured = measure_output(&tools, &output, &plan, &cancel).await.unwrap();
+
+		assert_eq!(check_tracks(&plan, &levels, &measured), Ok(Vec::new()), "{name}");
+	}
 }
 
 #[tokio::test]
